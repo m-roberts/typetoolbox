@@ -1,5 +1,40 @@
 site_name: typetoolbox
+site_description: Runtime utilities for inspecting and resolving Python generics
+site_url: https://example.com/typetoolbox
+
 theme:
   name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: teal
+      accent: indigo
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.highlight:
+      anchor_linenums: true
+
 nav:
   - Home: index.md
+  - Getting Started: getting-started.md
+  - Concepts: concepts.md
+  - Guides:
+      - Mapping TypeVars: guides/mapping.md
+      - Resolving Types: guides/resolving.md
+      - Discovering Implementations: guides/discovery.md
+  - API Reference:
+      - Generics Module: reference/generics.md
+      - Utils Module: reference/utils.md
