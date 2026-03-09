@@ -5,14 +5,18 @@ import pytest
 
 from typetoolbox.generics import (
     GenericTypeMap,
+    SpecializationInfo,
+    build_specialization_index,
     find_specializations,
+    find_specializations_by_args,
     get_generic_bases,
     get_generic_mapping,
     get_generic_type,
     get_generic_type_args,
+    inspect_specializations,
     is_generic_type,
     resolve_typevars,
-    try_to_map_generic_args_to_open_type,
+    try_to_map_generic_args_to_specialization,
 )
 
 X = TypeVar("X")
@@ -209,9 +213,14 @@ def test_three_generic_type_args(test_type: type, x: type, y: type, z: type):
         (int, False),
     ],
 )
-def test_is_generic_mapping_open(test_type: type, expected: bool):
+def test_is_mapping_generic(test_type: type, expected: bool):
     mapping = GenericTypeMap(test_type)
-    assert mapping.is_generic_mapping_open() is expected
+    assert mapping.is_mapping_generic() is expected
+
+
+def test_is_mapping_specialized():
+    assert GenericTypeMap(IntY).is_mapping_generic() is True
+    assert GenericTypeMap(IntFloat).is_mapping_specialized() is True
 
 
 def test_recursive_linking_in_mappings():
@@ -239,7 +248,7 @@ def test_is_singleton_per_type():
 
 
 @pytest.mark.parametrize(
-    "open_type, closed_type, result_type",
+    "generic_type, specialization_type, result_type",
     [
         (OperationHandler, AHandler, OperationHandler[ACommand, None]),
         (OperationHandler, BHandler, OperationHandler[BQuery, BQueryResult]),
@@ -249,8 +258,14 @@ def test_is_singleton_per_type():
         (CommandHandler[TCommand], int, CommandHandler[TCommand]),  # type: ignore
     ],
 )
-def test_try_to_complete_generic(open_type, closed_type, result_type):
-    assert try_to_map_generic_args_to_open_type(open_type, closed_type) == result_type
+def test_try_to_map_generic_args_to_specialization(
+    generic_type,
+    specialization_type,
+    result_type,
+):
+    assert (
+        try_to_map_generic_args_to_specialization(generic_type, specialization_type) == result_type
+    )
 
 
 @pytest.mark.parametrize(
@@ -307,7 +322,7 @@ def test_get_generic_mapping_with_type_and_instance():
     assert mapping_from_instance[X] is int
     assert mapping_from_instance[Y] is float
 
-    assert get_generic_mapping(123).is_generic_mapping_closed()
+    assert get_generic_mapping(123).is_mapping_specialized()
 
 
 def test_resolve_typevars_nested_alias():
@@ -339,3 +354,94 @@ def test_find_specializations():
 def test_find_specializations_with_predicate():
     result = find_specializations(TestXY, where=lambda args: args == (int, float))
     assert result == [IntFloat]
+
+
+def test_inspect_specializations_specialization_only_by_default():
+    infos = inspect_specializations(TestXY)
+
+    assert {info.implementation for info in infos} == {IntStr, IntFloat}
+    assert all(not info.is_generic for info in infos)
+    assert all(isinstance(info, SpecializationInfo) for info in infos)
+
+
+def test_inspect_specializations_include_generic():
+    infos = inspect_specializations(TestXY, include_generic=True)
+    info_by_impl = {info.implementation: info for info in infos}
+
+    assert IntY in info_by_impl
+    assert info_by_impl[IntY].is_generic is True
+    assert info_by_impl[IntStr].mapping["X"] is int
+    assert info_by_impl[IntStr].mapping["Y"] is str
+
+
+def test_inspect_specializations_where_filter():
+    infos = inspect_specializations(
+        TestXY,
+        where=lambda info: (not info.is_generic) and info.resolved_args == (int, float),
+    )
+    assert [info.implementation for info in infos] == [IntFloat]
+
+
+def test_inspect_specializations_deduplicates_diamond_hierarchy():
+    class BaseDup(Generic[X]):
+        pass
+
+    class MidDup(BaseDup[int]):
+        pass
+
+    class LeftDup(MidDup):
+        pass
+
+    class RightDup(MidDup):
+        pass
+
+    class LeafDup(LeftDup, RightDup):
+        pass
+
+    infos = inspect_specializations(BaseDup, include_generic=True)
+    implementations = [info.implementation for info in infos]
+    assert implementations.count(LeafDup) == 1
+
+
+def test_find_specializations_by_args_exact_match_and_no_match():
+    assert find_specializations_by_args(TestXY, (int, float)) == [IntFloat]
+    assert find_specializations_by_args(TestXY, (bytes, str)) == []
+
+
+def test_find_specializations_by_args_returns_multiple_matches():
+    class BaseMulti(Generic[X]):
+        pass
+
+    class MatchOne(BaseMulti[int]):
+        pass
+
+    class MatchTwo(BaseMulti[int]):
+        pass
+
+    matches = find_specializations_by_args(BaseMulti, (int,))
+    assert set(matches) == {MatchOne, MatchTwo}
+
+
+def test_build_specialization_index_groups_by_resolved_args():
+    index = build_specialization_index(TestXY)
+    assert set(index[(int, str)]) == {IntStr}
+    assert set(index[(int, float)]) == {IntFloat}
+
+
+def test_build_specialization_index_ignores_generic_mappings():
+    index = build_specialization_index(TestXY)
+    assert (int, Y) not in index
+
+
+def test_build_specialization_index_supports_multiple_classes_per_key():
+    class BaseMulti(Generic[X]):
+        pass
+
+    class MatchOne(BaseMulti[int]):
+        pass
+
+    class MatchTwo(BaseMulti[int]):
+        pass
+
+    index = build_specialization_index(BaseMulti)
+    assert set(index[(int,)]) == {MatchOne, MatchTwo}

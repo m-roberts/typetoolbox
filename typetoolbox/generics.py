@@ -2,6 +2,7 @@ import types
 import typing
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import reduce
 from operator import or_
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, Union, cast
@@ -17,6 +18,15 @@ TypingGenericAlias: tuple[type, ...] = tuple(
 )
 GenericDefinitionClasses = (Generic, Protocol)
 _NON_GENERIC_ORIGINS = {Union, tuple, Callable, ClassVar, types.UnionType}
+
+
+@dataclass(frozen=True)
+class SpecializationInfo:
+    implementation: type
+    resolved_alias: object
+    resolved_args: tuple[object, ...]
+    mapping: dict[str, object]
+    is_generic: bool
 
 
 def _apply_type_args(tp: object, args: tuple[object, ...]) -> object:
@@ -188,14 +198,14 @@ class GenericTypeMap(metaclass=_GenericTypeMapMeta):
             return key.__name__
         return key
 
-    def is_generic_mapping_open(self) -> bool:
+    def is_mapping_generic(self) -> bool:
         for value in self._inner_map.values():
             if isinstance(value, TypeVar):
                 return True
         return False
 
-    def is_generic_mapping_closed(self) -> bool:
-        return not self.is_generic_mapping_open()
+    def is_mapping_specialized(self) -> bool:
+        return not self.is_mapping_generic()
 
     def __getitem__(self, key: TypeVar | str):
         lookup = self._lookup_key(key)
@@ -292,30 +302,33 @@ def get_generic_type_args(tp: object):
     return ()
 
 
-def try_to_map_generic_args_to_open_type(open_type: object, closed_type: object) -> object:
-    open_mapping = GenericTypeMap(open_type)
-    closed_mapping = GenericTypeMap(closed_type)
+def try_to_map_generic_args_to_specialization(
+    generic_type: object,
+    specialization_type: object,
+) -> object:
+    generic_mapping = GenericTypeMap(generic_type)
+    specialization_mapping = GenericTypeMap(specialization_type)
 
-    if open_mapping.is_generic_mapping_closed():
-        return open_type
+    if generic_mapping.is_mapping_specialized():
+        return generic_type
 
     output_args = []
 
-    generic_args = get_generic_type_args(open_type)
+    generic_args = get_generic_type_args(generic_type)
 
-    for a in generic_args:
-        if from_closed := closed_mapping.get(a):
-            output_args.append(from_closed)
+    for arg in generic_args:
+        if from_specialization := specialization_mapping.get(arg):
+            output_args.append(from_specialization)
             continue
 
-        if from_open := open_mapping.get(a):
-            if linked_to_open := closed_mapping.get(from_open):
-                output_args.append(linked_to_open)
+        if from_generic := generic_mapping.get(arg):
+            if linked_to_generic := specialization_mapping.get(from_generic):
+                output_args.append(linked_to_generic)
                 continue
 
-        output_args.append(a)
+        output_args.append(arg)
 
-    return _apply_type_args(open_type, tuple(output_args))
+    return _apply_type_args(generic_type, tuple(output_args))
 
 
 def get_generic_type(obj: object):
@@ -384,14 +397,32 @@ def find_specializations(
 ) -> list[type]:
     """Find subclasses that fully close the generic args for the provided base."""
 
+    infos = inspect_specializations(base_generic, include_generic=False)
+
+    predicate = where if where is not None else lambda _args: True
+    return [
+        info.implementation
+        for info in infos
+        if info.resolved_args and predicate(info.resolved_args)
+    ]
+
+
+def inspect_specializations(
+    base_generic: object,
+    *,
+    include_generic: bool = False,
+    where: Callable[[SpecializationInfo], bool] | None = None,
+) -> list[SpecializationInfo]:
+    """Inspect generic specializations and return rich discovery information."""
+
     root = getattr(base_generic, "__origin__", None) or base_generic
     if not isinstance(root, type):
         return []
 
-    predicate = where if where is not None else lambda _args: True
+    predicate = where if where is not None else lambda _info: True
     base_args = get_generic_type_args(base_generic)
 
-    specializations: list[type] = []
+    specializations: list[SpecializationInfo] = []
     seen: set[type] = set()
 
     for sub in get_subclasses(root):
@@ -399,16 +430,45 @@ def find_specializations(
             continue
         seen.add(sub)
 
-        closed_alias = try_to_map_generic_args_to_open_type(base_generic, sub)
-        closed_map = GenericTypeMap(closed_alias)
-        if closed_map.is_generic_mapping_open():
+        resolved_alias = try_to_map_generic_args_to_specialization(base_generic, sub)
+        specialization_map = GenericTypeMap(resolved_alias)
+
+        resolved_args = tuple(specialization_map.get(arg, arg) for arg in base_args)
+        is_concrete_specialization = bool(resolved_args) and not any(
+            isinstance(arg, TypeVar) for arg in resolved_args
+        )
+        if not include_generic and not is_concrete_specialization:
             continue
 
-        resolved_args = tuple(closed_map.get(arg, arg) for arg in base_args)
-        if not resolved_args or any(isinstance(arg, TypeVar) for arg in resolved_args):
-            continue
-
-        if predicate(resolved_args):
-            specializations.append(sub)
+        info = SpecializationInfo(
+            implementation=sub,
+            resolved_alias=resolved_alias,
+            resolved_args=resolved_args,
+            mapping=dict(specialization_map.items()),
+            is_generic=not is_concrete_specialization,
+        )
+        if predicate(info):
+            specializations.append(info)
 
     return specializations
+
+
+def find_specializations_by_args(base_generic: object, args: tuple[object, ...]) -> list[type]:
+    """Find all concrete specializations for a base generic with exact resolved args."""
+
+    return [
+        info.implementation
+        for info in inspect_specializations(base_generic, include_generic=False)
+        if info.resolved_args == args
+    ]
+
+
+def build_specialization_index(base_generic: object) -> dict[tuple[object, ...], list[type]]:
+    """Build an index from resolved args to matching implementations."""
+
+    index: dict[tuple[object, ...], list[type]] = {}
+    for info in inspect_specializations(base_generic, include_generic=False):
+        bucket = index.setdefault(info.resolved_args, [])
+        bucket.append(info.implementation)
+
+    return index
