@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 from collections.abc import Callable
 from typing import ClassVar, Generic, Protocol, TypeVar, Union
 
@@ -7,6 +9,7 @@ from typetoolbox.generics import (
     GenericTypeMap,
     SpecializationInfo,
     build_specialization_index,
+    create_specialized_function,
     find_specializations,
     find_specializations_by_args,
     get_generic_bases,
@@ -445,3 +448,89 @@ def test_build_specialization_index_supports_multiple_classes_per_key():
 
     index = build_specialization_index(BaseMulti)
     assert set(index[(int,)]) == {MatchOne, MatchTwo}
+
+
+def test_create_specialized_function_specializes_signature_and_annotations():
+    def fn(left: X, right: list[Y]) -> tuple[X, list[Y]]:
+        return left, right
+
+    wrapped = create_specialized_function(fn, IntFloat)
+    signature = inspect.signature(wrapped)
+
+    assert signature.parameters["left"].annotation is int
+    assert signature.parameters["right"].annotation == list[float]
+    assert signature.return_annotation == tuple[int, list[float]]
+    assert wrapped.__annotations__ == {
+        "left": int,
+        "right": list[float],
+        "return": tuple[int, list[float]],
+    }
+    assert wrapped(1, [2.5]) == (1, [2.5])
+
+
+def test_create_specialized_function_preserves_unresolved_typevars():
+    def fn(left: X, right: Y) -> tuple[X, Y]:
+        return left, right
+
+    wrapped = create_specialized_function(fn, IntY)
+    signature = inspect.signature(wrapped)
+
+    assert signature.parameters["left"].annotation is int
+    assert signature.parameters["right"].annotation is Y
+    assert signature.return_annotation == tuple[int, Y]
+
+
+def test_create_specialized_function_preserves_default_values():
+    default_right = [2.5]
+
+    def fn(left: X, right: list[Y] = default_right) -> tuple[X, list[Y]]:  # ty:ignore[invalid-parameter-default]
+        return left, right
+
+    wrapped = create_specialized_function(fn, IntFloat)
+    signature = inspect.signature(wrapped)
+
+    assert signature.parameters["left"].annotation is int
+    assert signature.parameters["right"].annotation == list[float]
+    assert signature.parameters["right"].default is default_right
+    assert signature.return_annotation == tuple[int, list[float]]
+    assert wrapped(1) == (1, default_right)
+
+
+def test_create_specialized_function_preserves_generator_functions():
+    def fn(left: X, right: Y):
+        yield left
+        yield right
+
+    wrapped = create_specialized_function(fn, IntFloat)
+    signature = inspect.signature(wrapped)
+
+    assert inspect.isgeneratorfunction(wrapped)
+    assert signature.parameters["left"].annotation is int
+    assert signature.parameters["right"].annotation is float
+    assert list(wrapped(1, 2.5)) == [1, 2.5]
+
+
+def test_create_specialized_function_preserves_async_generator_functions():
+    async def fn(left: X, right: Y):
+        yield left
+        yield right
+
+    wrapped = create_specialized_function(fn, IntFloat)
+    signature = inspect.signature(wrapped)
+
+    async def collect():
+        return [item async for item in wrapped(1, 2.5)]
+
+    assert inspect.isasyncgenfunction(wrapped)
+    assert signature.parameters["left"].annotation is int
+    assert signature.parameters["right"].annotation is float
+    assert asyncio.run(collect()) == [1, 2.5]
+
+
+def test_create_specialized_function_returns_original_for_non_generic_function():
+    def fn(left: int, right: float) -> tuple[int, float]:
+        return left, right
+
+    wrapped = create_specialized_function(fn, IntFloat)
+
+    assert wrapped is fn

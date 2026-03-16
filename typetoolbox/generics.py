@@ -1,9 +1,10 @@
+import inspect
 import types
 import typing
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import reduce
+from functools import reduce, wraps
 from operator import or_
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, Union, cast
 
@@ -22,6 +23,17 @@ _NON_GENERIC_ORIGINS = {Union, tuple, Callable, ClassVar, types.UnionType}
 
 @dataclass(frozen=True)
 class SpecializationInfo:
+    """
+    Describes how a discovered subclass specializes a generic base type.
+
+    Attributes:
+        implementation: The concrete subclass or implementation that was found.
+        resolved_alias: The base generic projected onto `implementation`.
+        resolved_args: The resolved type arguments for the base generic in order.
+        mapping: A string-keyed view of the generic argument mapping.
+        is_generic: Whether the specialization still contains unresolved `TypeVar`s.
+    """
+
     implementation: type
     resolved_alias: object
     resolved_args: tuple[object, ...]
@@ -71,10 +83,12 @@ class _GenericTypeMapMeta(type):
 
 class GenericTypeMap(metaclass=_GenericTypeMapMeta):
     """
-    A class that represents a mapping between generic types and their implementations.
+    Resolve the visible `TypeVar` bindings for a generic class, alias, or instance.
 
-    This class allows you to define a mapping between generic types and their corresponding
-    implementations. It provides methods to access and modify the mapping.
+    `GenericTypeMap` walks generic definitions and implementations across the MRO-like
+    `__orig_bases__` chain and stores the resulting mapping by `TypeVar` name. The
+    resulting object is read-only and cached per input object, which makes it suitable
+    for repeated runtime specialization lookups.
 
     Example:
         ```python
@@ -84,10 +98,10 @@ class GenericTypeMap(metaclass=_GenericTypeMapMeta):
         class IntNode(Node[int]):
             pass
 
-        mapping = GenericTypeMap(Node)
+        mapping = GenericTypeMap(IntNode)
 
-        mapping["T"] # Returns int
-        mapping[T] # Returns int
+        assert mapping["T"] is int
+        assert mapping[T] is int
         ```
     """
 
@@ -199,12 +213,16 @@ class GenericTypeMap(metaclass=_GenericTypeMapMeta):
         return key
 
     def is_mapping_generic(self) -> bool:
+        """Return `True` when at least one mapped value is still an unresolved `TypeVar`."""
+
         for value in self._inner_map.values():
             if isinstance(value, TypeVar):
                 return True
         return False
 
     def is_mapping_specialized(self) -> bool:
+        """Return `True` when the mapping is fully concrete and contains no `TypeVar`s."""
+
         return not self.is_mapping_generic()
 
     def __getitem__(self, key: TypeVar | str):
@@ -217,15 +235,21 @@ class GenericTypeMap(metaclass=_GenericTypeMapMeta):
         raise ValueError("Cannot set items in a GenericTypeMap")
 
     def values(self):
+        """Return the resolved mapping values."""
+
         return self._inner_map.values()
 
     def get(self, key: object, default=None):
+        """Look up a `TypeVar` or type-variable name and return `default` when missing."""
+
         lookup = self._lookup_key(key)
         if not isinstance(lookup, str):
             return default
         return self._inner_map.get(lookup, default)
 
     def items(self):
+        """Return `(name, value)` pairs for the resolved generic mapping."""
+
         return self._inner_map.items()
 
     def __eq__(self, value: object) -> bool:
@@ -238,6 +262,17 @@ class GenericTypeMap(metaclass=_GenericTypeMapMeta):
 
 
 def get_generic_bases(cls: type, filter: Callable[[object], bool] = lambda _t: True):
+    """
+    Recursively collect generic base aliases from `cls.__orig_bases__`.
+
+    Args:
+        cls: The class whose generic bases should be traversed.
+        filter: Optional predicate used to keep only matching base entries.
+
+    Returns:
+        A list of generic base aliases in traversal order.
+    """
+
     queue = deque()
     queue.append(cls)
     items = []
@@ -256,8 +291,12 @@ def get_generic_bases(cls: type, filter: Callable[[object], bool] = lambda _t: T
 
 
 def is_generic_type(tp: object):
-    """Test if the given type is a generic type. This includes Generic itself, but
-    excludes special typing constructs such as Union, Tuple, Callable, ClassVar.
+    """
+    Return whether `tp` should be treated as a generic type definition or alias.
+
+    This includes `Generic` subclasses and most parameterized aliases, but excludes
+    special typing forms such as `Union`, `tuple`, `Callable`, and `ClassVar`.
+
     Example:
 
         is_generic_type(int) == False
@@ -285,6 +324,13 @@ def is_generic_type(tp: object):
 
 
 def get_generic_type_args(tp: object):
+    """
+    Return the declared generic type parameters for a generic class or alias.
+
+    The function walks origins and original bases until it finds the generic
+    definition that introduced the type parameters. Non-generic inputs return `()`.
+    """
+
     queue = deque()
     queue.append(tp)
 
@@ -306,6 +352,15 @@ def try_to_map_generic_args_to_specialization(
     generic_type: object,
     specialization_type: object,
 ) -> object:
+    """
+    Project the type arguments from `specialization_type` onto `generic_type`.
+
+    This is useful when `generic_type` is an abstract generic base and
+    `specialization_type` is a concrete or partially concrete subclass. The returned
+    value is `generic_type` rebuilt with the most specific arguments that can be
+    inferred from the specialization.
+    """
+
     generic_mapping = GenericTypeMap(generic_type)
     specialization_mapping = GenericTypeMap(specialization_type)
 
@@ -332,8 +387,13 @@ def try_to_map_generic_args_to_specialization(
 
 
 def get_generic_type(obj: object):
-    """Get the generic type of an object if possible, or runtime class otherwise.
-    Examples::
+    """
+    Return an object's runtime generic alias when available, otherwise `type(obj)`.
+
+    This prefers `__orig_class__`, which Python attaches to many instances of
+    parameterized generic classes.
+
+    Examples:
         class Node(Generic[T]):
             ...
         type(Node[int]()) == Node
@@ -347,7 +407,13 @@ def get_generic_type(obj: object):
 
 
 def get_generic_mapping(obj_or_type: object) -> GenericTypeMap:
-    """Build a GenericTypeMap from either a type alias, class, or object instance."""
+    """
+    Build a `GenericTypeMap` from a mapping, type alias, class, or object instance.
+
+    Existing `GenericTypeMap` objects are returned unchanged. Instances are first
+    converted with `get_generic_type(...)` so their runtime generic alias can be used
+    when available.
+    """
 
     if isinstance(obj_or_type, GenericTypeMap):
         return obj_or_type
@@ -384,7 +450,18 @@ def _resolve_typevars_inner(tp: object, mapping: GenericTypeMap, *, strict: bool
 def resolve_typevars(
     tp: object, mapping_source: GenericTypeMap | object, *, strict: bool = False
 ) -> object:
-    """Resolve TypeVars in a nested type expression using GenericTypeMap values."""
+    """
+    Resolve `TypeVar` occurrences inside a nested type expression.
+
+    Args:
+        tp: The type expression to rewrite.
+        mapping_source: A `GenericTypeMap`, type, alias, or instance that can supply
+            type-variable bindings.
+        strict: When `True`, raise `ValueError` if any `TypeVar` cannot be resolved.
+
+    Returns:
+        The rewritten type expression with any resolvable `TypeVar`s substituted.
+    """
 
     mapping = get_generic_mapping(mapping_source)
     return _resolve_typevars_inner(tp, mapping, strict=strict)
@@ -395,7 +472,17 @@ def find_specializations(
     *,
     where: Callable[[tuple[object, ...]], bool] | None = None,
 ) -> list[type]:
-    """Find subclasses that fully close the generic args for the provided base."""
+    """
+    Return concrete subclasses that fully specialize `base_generic`.
+
+    Args:
+        base_generic: The generic base class or alias to inspect.
+        where: Optional predicate that receives the resolved argument tuple for each
+            specialization.
+
+    Returns:
+        Matching implementation classes with no unresolved `TypeVar`s.
+    """
 
     infos = inspect_specializations(base_generic, include_generic=False)
 
@@ -413,7 +500,18 @@ def inspect_specializations(
     include_generic: bool = False,
     where: Callable[[SpecializationInfo], bool] | None = None,
 ) -> list[SpecializationInfo]:
-    """Inspect generic specializations and return rich discovery information."""
+    """
+    Discover subclasses of `base_generic` and describe how each one specializes it.
+
+    Args:
+        base_generic: The generic base class or alias to inspect.
+        include_generic: When `True`, include partially specialized subclasses that
+            still contain unresolved `TypeVar`s.
+        where: Optional predicate applied to each `SpecializationInfo` record.
+
+    Returns:
+        A list of `SpecializationInfo` records for matching subclasses.
+    """
 
     root = getattr(base_generic, "__origin__", None) or base_generic
     if not isinstance(root, type):
@@ -454,7 +552,9 @@ def inspect_specializations(
 
 
 def find_specializations_by_args(base_generic: object, args: tuple[object, ...]) -> list[type]:
-    """Find all concrete specializations for a base generic with exact resolved args."""
+    """
+    Return concrete specializations of `base_generic` whose resolved args exactly match `args`.
+    """
 
     return [
         info.implementation
@@ -464,7 +564,11 @@ def find_specializations_by_args(base_generic: object, args: tuple[object, ...])
 
 
 def build_specialization_index(base_generic: object) -> dict[tuple[object, ...], list[type]]:
-    """Build an index from resolved args to matching implementations."""
+    """
+    Build a lookup table from resolved generic-argument tuples to implementation classes.
+
+    Only fully concrete specializations are included in the returned index.
+    """
 
     index: dict[tuple[object, ...], list[type]] = {}
     for info in inspect_specializations(base_generic, include_generic=False):
@@ -472,3 +576,114 @@ def build_specialization_index(base_generic: object) -> dict[tuple[object, ...],
         bucket.append(info.implementation)
 
     return index
+
+
+def _get_function_annotations(func: Callable) -> dict[str, object]:
+    try:
+        return typing.get_type_hints(func, include_extras=True)
+    except Exception:
+        return dict(getattr(func, "__annotations__", {}))
+
+
+def _contains_typevars(tp: object) -> bool:
+    if isinstance(tp, TypeVar):
+        return True
+
+    if isinstance(tp, list):
+        return any(_contains_typevars(item) for item in tp)
+
+    if isinstance(tp, tuple):
+        return any(_contains_typevars(item) for item in tp)
+
+    args = getattr(tp, "__args__", None)
+    if not args:
+        return False
+
+    return any(_contains_typevars(arg) for arg in args)
+
+
+def create_specialized_function(func: Callable, specialized_type: type) -> Callable:
+    """
+    Wrap a callable with a signature specialized from a generic type mapping.
+
+    The returned callable forwards directly to `func` while replacing any annotated
+    `TypeVar` occurrences in the function signature with concrete types resolved from
+    `specialized_type`. Resolution is performed with `get_generic_mapping(...)` and
+    `resolve_typevars(...)`, so nested generic expressions such as `list[T]` or
+    `tuple[X, Y]` are specialized recursively.
+
+    The wrapper preserves runtime behavior and metadata expected by introspection:
+
+    - Parameter defaults are preserved.
+    - Existing non-generic annotations are left unchanged.
+    - Unresolved `TypeVar` values remain in the signature when `specialized_type`
+      only partially closes the generic mapping.
+    - `__annotations__` and `inspect.signature(...)` reflect the specialized types.
+    - Regular callables, coroutine functions, generator functions, and async
+      generator functions keep their original callable kind.
+
+    Args:
+        func: The callable whose annotated signature should be specialized.
+        specialized_type: A type that can be converted into a `GenericTypeMap` and used
+            as the source of resolved type arguments.
+
+    Returns:
+        A wrapper around `func` with the same runtime behavior but a rewritten
+        signature and annotations derived from `specialized_type`.
+    """
+
+    mapping = get_generic_mapping(specialized_type)
+    original_signature = inspect.signature(func)
+    evaluated_annotations = _get_function_annotations(func)
+
+    if not any(_contains_typevars(annotation) for annotation in evaluated_annotations.values()):
+        return func
+
+    specialized_annotations: dict[str, object] = {}
+    specialized_parameters = []
+
+    for parameter in original_signature.parameters.values():
+        annotation = evaluated_annotations.get(parameter.name, parameter.annotation)
+        if annotation is not inspect.Signature.empty:
+            annotation = resolve_typevars(annotation, mapping)
+            specialized_annotations[parameter.name] = annotation
+        specialized_parameters.append(parameter.replace(annotation=annotation))
+
+    return_annotation = evaluated_annotations.get("return", original_signature.return_annotation)
+    if return_annotation is not inspect.Signature.empty:
+        return_annotation = resolve_typevars(return_annotation, mapping)
+        specialized_annotations["return"] = return_annotation
+
+    specialized_signature = original_signature.replace(
+        parameters=specialized_parameters,
+        return_annotation=return_annotation,
+    )
+
+    if inspect.isasyncgenfunction(func):
+
+        @wraps(func)
+        async def wrapped(*args: object, **kwargs: object):
+            async for item in func(*args, **kwargs):
+                yield item
+
+    elif inspect.iscoroutinefunction(func):
+
+        @wraps(func)
+        async def wrapped(*args: object, **kwargs: object):
+            return await func(*args, **kwargs)
+
+    elif inspect.isgeneratorfunction(func):
+
+        @wraps(func)
+        def wrapped(*args: object, **kwargs: object):
+            yield from func(*args, **kwargs)
+
+    else:
+
+        @wraps(func)
+        def wrapped(*args: object, **kwargs: object):
+            return func(*args, **kwargs)
+
+    wrapped.__annotations__ = specialized_annotations
+    wrapped.__signature__ = specialized_signature  # ty:ignore[invalid-assignment]
+    return wrapped
