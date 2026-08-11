@@ -1,6 +1,7 @@
 import inspect
 import types
 import typing
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -69,15 +70,27 @@ def _apply_type_args(tp: object, args: tuple[object, ...]) -> object:
 class _GenericTypeMapMeta(type):
     """
     Metaclass for GenericTypeMap that implements caching of instances.
+
+    The cache holds its keys weakly: a strong cache keyed by the mapped type
+    keeps every type it has ever seen alive for the lifetime of the process,
+    which leaks unboundedly for callers that create classes dynamically (for
+    example a DI container minting a specialised decorator class per
+    resolution). With weak keys, a mapped type that becomes otherwise
+    unreachable simply drops out of the cache along with its entry.
     """
 
-    _cache: dict[object, "GenericTypeMap"] = {}
+    _cache: "weakref.WeakKeyDictionary[Any, GenericTypeMap]" = weakref.WeakKeyDictionary()
 
     def __call__(cls, mapped_type: object):
         if mapped_type in cls._cache:
             return cls._cache[mapped_type]
         instance = super().__call__(mapped_type)
-        cls._cache[mapped_type] = instance
+        try:
+            cls._cache[mapped_type] = instance
+        except TypeError:
+            # Not weakref-able (e.g. an instance of a __slots__ class used as
+            # the mapped object) — serve it uncached rather than pin it.
+            pass
         return instance
 
 

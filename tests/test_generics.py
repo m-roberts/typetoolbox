@@ -534,3 +534,25 @@ def test_create_specialized_function_returns_original_for_non_generic_function()
     wrapped = create_specialized_function(fn, IntFloat)
 
     assert wrapped is fn
+
+
+def test_generic_type_map_caches_instances():
+    assert GenericTypeMap(TestXY) is GenericTypeMap(TestXY)
+
+
+def test_generic_type_map_does_not_pin_dynamically_created_types():
+    import gc
+    import types
+    import weakref
+
+    dynamic = types.new_class("_DynamicTestXYSub", (TestXY[int, str],), {})
+    GenericTypeMap(dynamic)
+
+    ref = weakref.ref(dynamic)
+    del dynamic
+    gc.collect()
+
+    assert ref() is None, (
+        "GenericTypeMap's cache kept a dynamically created class alive — "
+        "the cache must hold its keys weakly"
+    )
